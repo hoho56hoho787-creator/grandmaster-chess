@@ -187,19 +187,22 @@ class StockfishEngine(private val binaryFile: File?) {
     private var reader: BufferedReader? = null
     private var writer: BufferedWriter? = null
     private var currentConfig: EngineConfig = EngineConfig()
-    private val recentEngineLogs = ArrayDeque<String>(60)
-    private val optionLines = mutableListOf<String>()
+    private val recentEngineLogs = ArrayDeque<String>(80)
+    private val optionLines = linkedSetOf<String>()
 
     @Volatile
     private var isInitialized: Boolean = false
 
     fun isAvailable(): Boolean {
         val file = binaryFile ?: return false
-        if (!file.exists()) return false
+        if (!file.exists() || !file.isFile || file.length() <= 0L) return false
         if (!file.canExecute()) {
             try {
-                file.setExecutable(true)
+                file.setExecutable(true, true)
+            } catch (_: SecurityException) {
+                return false
             } catch (_: Exception) {
+                return false
             }
         }
         return file.canExecute()
@@ -214,21 +217,22 @@ class StockfishEngine(private val binaryFile: File?) {
             }
             return true
         }
-
+        stop()
         return try {
-            val file = binaryFile!!
+            val file = binaryFile ?: return false
             val processBuilder = ProcessBuilder(file.absolutePath)
             processBuilder.redirectErrorStream(true)
             val startedProcess = processBuilder.start()
             process = startedProcess
-            reader = BufferedReader(InputStreamReader(startedProcess.inputStream))
-            writer = BufferedWriter(OutputStreamWriter(startedProcess.outputStream))
+            reader = BufferedReader(InputStreamReader(startedProcess.inputStream, Charsets.UTF_8))
+            writer = BufferedWriter(OutputStreamWriter(startedProcess.outputStream, Charsets.UTF_8))
             isInitialized = false
             optionLines.clear()
-
             val initialized = initializeUci()
             if (initialized) {
                 applyConfig(currentConfig)
+            } else {
+                stop()
             }
             initialized
         } catch (_: Exception) {
@@ -244,24 +248,30 @@ class StockfishEngine(private val binaryFile: File?) {
             false
         } catch (_: IllegalThreadStateException) {
             true
+        } catch (_: Exception) {
+            false
         }
     }
 
     private fun recordLog(line: String) {
-        if (recentEngineLogs.size >= 60) {
+        if (recentEngineLogs.size >= 80) {
             recentEngineLogs.removeFirst()
         }
         recentEngineLogs.addLast(line)
     }
 
+    @Synchronized
     fun getRecentLogs(): List<String> = recentEngineLogs.toList()
 
+    @Synchronized
     fun getSupportedOptionLines(): List<String> = optionLines.toList()
 
     @Synchronized
     fun sendRawCommand(command: String): Boolean {
+        val cleanCommand = command.trim()
+        if (cleanCommand.isEmpty()) return false
         if (!startIfNeeded()) return false
-        return sendCommand(command)
+        return sendCommand(cleanCommand)
     }
 
     private fun sendCommand(command: String): Boolean {
@@ -278,18 +288,33 @@ class StockfishEngine(private val binaryFile: File?) {
         }
     }
 
+    private fun buildPositionCommand(fen: String, movesUci: List<String>): String {
+        val cleanFen = fen.trim()
+        val validMoves = movesUci.mapNotNull { move ->
+            val cleaned = move.trim()
+            if (cleaned.isEmpty()) null else cleaned
+        }
+        return if (validMoves.isEmpty()) {
+            "position fen $cleanFen"
+        } else {
+            "position fen $cleanFen moves ${validMoves.joinToString(" ")}"
+        }
+    }
+
     private fun initializeUci(): Boolean {
         if (!sendCommand("uci")) return false
-        val deadline = System.currentTimeMillis() + 5000L
+        val deadline = System.currentTimeMillis() + 6000L
         while (System.currentTimeMillis() < deadline) {
-            val line = readLineWithTimeout(400L) ?: continue
+            val remaining = (deadline - System.currentTimeMillis()).coerceAtLeast(50L)
+            val line = readLineWithTimeout(minOf(400L, remaining)) ?: continue
             val trimmed = line.trim()
+            if (trimmed.isEmpty()) continue
             recordLog(trimmed)
             if (trimmed.startsWith("option ")) {
                 optionLines.add(trimmed)
             } else if (trimmed == "uciok") {
                 isInitialized = true
-                return waitReady(3000L)
+                return waitReady(3500L)
             }
         }
         return false
@@ -297,10 +322,13 @@ class StockfishEngine(private val binaryFile: File?) {
 
     fun waitReady(timeoutMs: Long = 3000L): Boolean {
         if (!sendCommand("isready")) return false
-        val deadline = System.currentTimeMillis() + timeoutMs
+        val safeTimeout = timeoutMs.coerceIn(100L, 15000L)
+        val deadline = System.currentTimeMillis() + safeTimeout
         while (System.currentTimeMillis() < deadline) {
-            val line = readLineWithTimeout(300L) ?: continue
+            val remaining = (deadline - System.currentTimeMillis()).coerceAtLeast(50L)
+            val line = readLineWithTimeout(minOf(350L, remaining)) ?: continue
             val trimmed = line.trim()
+            if (trimmed.isEmpty()) continue
             recordLog(trimmed)
             if (trimmed == "readyok") {
                 return true
@@ -311,34 +339,42 @@ class StockfishEngine(private val binaryFile: File?) {
 
     @Synchronized
     fun applyConfig(config: EngineConfig): Boolean {
-        currentConfig = config
-        if (!startIfNeeded()) return false
-
         val safeSkill = config.skillLevel.coerceIn(0, 20)
+        val safeDepth = config.depth.coerceIn(1, 30)
+        val safeMoveTime = config.moveTimeMs.coerceIn(50L, 60000L)
         val safeMultiPv = config.multiPv.coerceIn(1, 5)
         val safeThreads = config.threads.coerceIn(1, 8)
         val safeHash = config.hashMb.coerceIn(1, 512)
         val safeElo = config.elo.coerceIn(1100, 3190)
         val safeOverhead = config.moveOverheadMs.coerceIn(0, 5000)
 
+        val normalized = config.copy(
+            skillLevel = safeSkill,
+            depth = safeDepth,
+            moveTimeMs = safeMoveTime,
+            multiPv = safeMultiPv,
+            threads = safeThreads,
+            hashMb = safeHash,
+            elo = safeElo,
+            moveOverheadMs = safeOverhead
+        )
+        currentConfig = normalized
+
+        if (!startIfNeeded()) return false
+
         sendCommand("setoption name Threads value $safeThreads")
         sendCommand("setoption name Hash value $safeHash")
         sendCommand("setoption name MultiPV value $safeMultiPv")
         sendCommand("setoption name Move Overhead value $safeOverhead")
-        sendCommand("setoption name Ponder value ${if (config.ponderEnabled) "true" else "false"}")
-        sendCommand("setoption name UCI_LimitStrength value ${if (config.limitStrength) "true" else "false"}")
-        sendCommand("setoption name UCI_AnalyseMode value ${if (config.analyseMode) "true" else "false"}")
-
-        if (config.limitStrength) {
+        sendCommand("setoption name Ponder value ${if (normalized.ponderEnabled) "true" else "false"}")
+        sendCommand("setoption name UCI_LimitStrength value ${if (normalized.limitStrength) "true" else "false"}")
+        sendCommand("setoption name UCI_AnalyseMode value ${if (normalized.analyseMode) "true" else "false"}")
+        if (normalized.limitStrength) {
             sendCommand("setoption name UCI_Elo value $safeElo")
         } else {
             sendCommand("setoption name Skill Level value $safeSkill")
         }
-
-        if (config.showWdl) {
-            sendCommand("setoption name UCI_ShowWDL value true")
-        }
-
+        sendCommand("setoption name UCI_ShowWDL value ${if (normalized.showWdl) "true" else "false"}")
         return waitReady(2500L)
     }
 
@@ -369,27 +405,25 @@ class StockfishEngine(private val binaryFile: File?) {
 
     @Synchronized
     fun stopSearch() {
-        sendCommand("stop")
+        if (isAlive()) {
+            sendCommand("stop")
+        }
     }
 
     @Synchronized
     fun requestBoardDisplay(fen: String, movesUci: List<String> = emptyList()): List<String> {
-        if (!startIfNeeded()) return emptyList()
-        val posCmd = if (movesUci.isEmpty()) {
-            "position fen $fen"
-        } else {
-            "position fen $fen moves ${movesUci.joinToString(" ")}"
-        }
+        if (fen.isBlank() || !startIfNeeded()) return emptyList()
+        val posCmd = buildPositionCommand(fen, movesUci)
         if (!sendCommand(posCmd)) return emptyList()
         if (!sendCommand("d")) return emptyList()
-
         val output = mutableListOf<String>()
         val deadline = System.currentTimeMillis() + 1500L
         while (System.currentTimeMillis() < deadline) {
-            val line = readLineWithTimeout(200L) ?: break
+            val remaining = (deadline - System.currentTimeMillis()).coerceAtLeast(30L)
+            val line = readLineWithTimeout(minOf(250L, remaining)) ?: break
             val trimmed = line.trim()
-            recordLog(trimmed)
             if (trimmed.isNotEmpty()) {
+                recordLog(trimmed)
                 output.add(trimmed)
             }
         }
@@ -402,37 +436,33 @@ class StockfishEngine(private val binaryFile: File?) {
         perftDepth: Int = 2,
         movesUci: List<String> = emptyList()
     ): PerftResult? {
-        if (!startIfNeeded()) return null
+        if (fen.isBlank() || !startIfNeeded()) return null
         val clampedDepth = perftDepth.coerceIn(1, 5)
-        val posCmd = if (movesUci.isEmpty()) {
-            "position fen $fen"
-        } else {
-            "position fen $fen moves ${movesUci.joinToString(" ")}"
-        }
+        val posCmd = buildPositionCommand(fen, movesUci)
         if (!sendCommand(posCmd)) return null
         if (!waitReady(1500L)) return null
-
         val startTime = System.currentTimeMillis()
         if (!sendCommand("go perft $clampedDepth")) return null
-
         var totalNodes = 0L
         val collected = mutableListOf<String>()
         val deadline = startTime + 12000L
-
         while (System.currentTimeMillis() < deadline) {
-            val line = readLineWithTimeout(300L) ?: continue
+            val remaining = (deadline - System.currentTimeMillis()).coerceAtLeast(50L)
+            val line = readLineWithTimeout(minOf(350L, remaining)) ?: continue
             val trimmed = line.trim()
             if (trimmed.isEmpty()) continue
             recordLog(trimmed)
             collected.add(trimmed)
-
             if (trimmed.startsWith("Nodes searched:")) {
-                val numPart = trimmed.substringAfter("Nodes searched:").trim().split(Regex("\\s+")).firstOrNull()
+                val numPart = trimmed
+                    .substringAfter("Nodes searched:")
+                    .trim()
+                    .split(Regex("\\s+"))
+                    .firstOrNull()
                 totalNodes = numPart?.toLongOrNull() ?: 0L
                 break
             }
         }
-
         val elapsed = (System.currentTimeMillis() - startTime).coerceAtLeast(1L)
         return PerftResult(
             depth = clampedDepth,
@@ -444,13 +474,9 @@ class StockfishEngine(private val binaryFile: File?) {
 
     @Synchronized
     fun startInfiniteSearch(fen: String, movesUci: List<String> = emptyList()): Boolean {
-        if (!startIfNeeded()) return false
+        if (fen.isBlank() || !startIfNeeded()) return false
         sendCommand("stop")
-        val posCmd = if (movesUci.isEmpty()) {
-            "position fen $fen"
-        } else {
-            "position fen $fen moves ${movesUci.joinToString(" ")}"
-        }
+        val posCmd = buildPositionCommand(fen, movesUci)
         if (!sendCommand(posCmd)) return false
         if (!waitReady(1500L)) return false
         return sendCommand("go infinite")
@@ -481,7 +507,6 @@ class StockfishEngine(private val binaryFile: File?) {
             depth = depth
         )
         if (!raw.isFromEngine || isWhiteTurn) return raw
-
         val sign = -1
         val adjustedCp = raw.scoreCp?.times(sign)
         val adjustedMate = raw.mateIn?.times(sign)
@@ -531,21 +556,14 @@ class StockfishEngine(private val binaryFile: File?) {
         moveTimeMs: Long? = null,
         depth: Int? = null
     ): EngineAnalysis {
-        if (!startIfNeeded()) {
+        if (fen.isBlank() || !startIfNeeded()) {
             return EngineAnalysis(isFromEngine = false)
         }
-
         val targetMoveTime = (moveTimeMs ?: currentConfig.moveTimeMs).coerceIn(50L, 60000L)
         val targetDepth = (depth ?: currentConfig.depth).coerceIn(1, 30)
 
         sendCommand("stop")
-
-        val positionCmd = if (movesUci.isEmpty()) {
-            "position fen $fen"
-        } else {
-            "position fen $fen moves ${movesUci.joinToString(" ")}"
-        }
-
+        val positionCmd = buildPositionCommand(fen, movesUci)
         if (!sendCommand(positionCmd)) {
             return EngineAnalysis(isFromEngine = false)
         }
@@ -571,10 +589,11 @@ class StockfishEngine(private val binaryFile: File?) {
         val pvByIndex = mutableMapOf<Int, PvLine>()
 
         val deadline = System.currentTimeMillis() + targetMoveTime + 7000L
-
         while (System.currentTimeMillis() < deadline) {
-            val line = readLineWithTimeout(400L) ?: continue
+            val remaining = (deadline - System.currentTimeMillis()).coerceAtLeast(50L)
+            val line = readLineWithTimeout(minOf(450L, remaining)) ?: continue
             val trimmed = line.trim()
+            if (trimmed.isEmpty()) continue
             recordLog(trimmed)
 
             if (trimmed.startsWith("info ")) {
@@ -583,7 +602,7 @@ class StockfishEngine(private val binaryFile: File?) {
                 var pvIdx = 1
                 val multipvPos = tokens.indexOf("multipv")
                 if (multipvPos != -1 && multipvPos + 1 < tokens.size) {
-                    pvIdx = tokens[multipvPos + 1].toIntOrNull() ?: 1
+                    pvIdx = (tokens[multipvPos + 1].toIntOrNull() ?: 1).coerceAtLeast(1)
                 }
 
                 val depthPos = tokens.indexOf("depth")
@@ -651,7 +670,10 @@ class StockfishEngine(private val binaryFile: File?) {
                 val pvPos = tokens.indexOf("pv")
                 if (pvPos != -1 && pvPos + 1 < tokens.size) {
                     for (i in (pvPos + 1) until tokens.size) {
-                        pvMoves.add(tokens[i])
+                        val moveToken = tokens[i]
+                        if (moveToken.isNotEmpty()) {
+                            pvMoves.add(moveToken)
+                        }
                     }
                 }
 
@@ -695,13 +717,15 @@ class StockfishEngine(private val binaryFile: File?) {
 
     private fun readLineWithTimeout(timeoutMs: Long): String? {
         val r = reader ?: return null
-        val start = System.currentTimeMillis()
-        while (System.currentTimeMillis() - start < timeoutMs) {
+        val safeTimeout = timeoutMs.coerceIn(10L, 15000L)
+        val deadline = System.currentTimeMillis() + safeTimeout
+        while (System.currentTimeMillis() < deadline) {
             try {
                 if (r.ready()) {
                     return r.readLine()
                 }
-                Thread.sleep(20L)
+                val waitSlice = minOf(25L, (deadline - System.currentTimeMillis()).coerceAtLeast(1L))
+                Thread.sleep(waitSlice)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 return null
@@ -714,22 +738,51 @@ class StockfishEngine(private val binaryFile: File?) {
 
     @Synchronized
     fun stop() {
-        try {
-            sendCommand("stop")
-            sendCommand("quit")
-        } catch (_: Exception) {
-        }
-        try {
-            process?.waitFor(300L, TimeUnit.MILLISECONDS)
-        } catch (_: Exception) {
-        }
-        try {
-            process?.destroyForcibly()
-        } catch (_: Exception) {
-        }
+        val currentProcess = process
+        val currentReader = reader
+        val currentWriter = writer
+
         process = null
         reader = null
         writer = null
         isInitialized = false
+
+        if (currentProcess != null && isProcessAlive(currentProcess)) {
+            try {
+                currentWriter?.write("stop\nquit\n")
+                currentWriter?.flush()
+            } catch (_: Exception) {
+            }
+            try {
+                currentProcess.waitFor(300L, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            } catch (_: Exception) {
+            }
+        }
+
+        try {
+            currentReader?.close()
+        } catch (_: Exception) {
+        }
+        try {
+            currentWriter?.close()
+        } catch (_: Exception) {
+        }
+        try {
+            currentProcess?.destroyForcibly()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun isProcessAlive(target: Process): Boolean {
+        return try {
+            target.exitValue()
+            false
+        } catch (_: IllegalThreadStateException) {
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 }
