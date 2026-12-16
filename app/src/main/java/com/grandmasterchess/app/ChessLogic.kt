@@ -1,425 +1,371 @@
 package com.grandmasterchess.app
 
-import kotlin.math.abs
-
 enum class PieceColor {
-    WHITE, BLACK;
+    WHITE,
+    BLACK;
 
     fun opposite(): PieceColor = if (this == WHITE) BLACK else WHITE
 }
 
-enum class PieceType(val symbol: String) {
-    KING("K"),
-    QUEEN("Q"),
-    ROOK("R"),
-    BISHOP("B"),
-    KNIGHT("N"),
-    PAWN("")
+enum class PieceType {
+    PAWN,
+    KNIGHT,
+    BISHOP,
+    ROOK,
+    QUEEN,
+    KING
 }
 
-data class Piece(
+data class BoardPiece(
     val color: PieceColor,
-    val type: PieceType,
-    val hasMoved: Boolean = false
+    val type: PieceType
 )
 
-data class Square(val row: Int, val col: Int) {
-    fun toAlgebraic(): String {
-        val file = ('a' + col)
-        val rank = (8 - row)
-        return "$file$rank"
-    }
+data class MoveRecord(
+    val moveNumber: Int,
+    val side: PieceColor,
+    val san: String,
+    val uci: String,
+    val captured: BoardPiece? = null
+)
 
-    fun toUci(): String = toAlgebraic()
-
-    companion object {
-        fun fromAlgebraic(notation: String): Square? {
-            if (notation.length < 2) return null
-            val col = notation[0].lowercaseChar() - 'a'
-            val rank = notation[1].digitToIntOrNull() ?: return null
-            val row = 8 - rank
-            if (row !in 0..7 || col !in 0..7) return null
-            return Square(row, col)
-        }
-    }
-}
-
-data class Move(
-    val from: Square,
-    val to: Square,
-    val promotion: PieceType? = null,
-    val isCastleKingside: Boolean = false,
-    val isCastleQueenside: Boolean = false,
-    val isEnPassant: Boolean = false
-) {
-    fun toUci(): String {
-        val promo = when (promotion) {
-            PieceType.QUEEN -> "q"
-            PieceType.ROOK -> "r"
-            PieceType.BISHOP -> "b"
-            PieceType.KNIGHT -> "n"
-            else -> ""
-        }
-        return "${from.toUci()}${to.toUci()}$promo"
-    }
-}
-
-data class GameState(
-    val board: Array<Array<Piece?>> = initialBoard(),
-    val turn: PieceColor = PieceColor.WHITE,
-    val enPassantTarget: Square? = null,
-    val halfMoveClock: Int = 0,
+data class ChessGameState(
+    val board: Map<String, BoardPiece>,
+    val turn: PieceColor,
+    val selectedSquare: String? = null,
+    val lastMoveUci: String? = null,
+    val moveHistory: List<MoveRecord> = emptyList(),
+    val uciHistory: List<String> = emptyList(),
     val fullMoveNumber: Int = 1,
-    val moveHistorySan: List<String> = emptyList(),
-    val lastMove: Move? = null
+    val isCheck: Boolean = false,
+    val isGameOver: Boolean = false,
+    val gameResultText: String? = null,
+    val isEngineThinking: Boolean = false
 ) {
-    fun cloneBoard(): Array<Array<Piece?>> = Array(8) { r -> board[r].copyOf() }
-
-    fun copyState(
-        board: Array<Array<Piece?>> = this.cloneBoard(),
-        turn: PieceColor = this.turn,
-        enPassantTarget: Square? = this.enPassantTarget,
-        halfMoveClock: Int = this.halfMoveClock,
-        fullMoveNumber: Int = this.fullMoveNumber,
-        moveHistorySan: List<String> = this.moveHistorySan,
-        lastMove: Move? = this.lastMove
-    ): GameState = GameState(
-        board = board,
-        turn = turn,
-        enPassantTarget = enPassantTarget,
-        halfMoveClock = halfMoveClock,
-        fullMoveNumber = fullMoveNumber,
-        moveHistorySan = moveHistorySan,
-        lastMove = lastMove
-    )
-
-    companion object {
-        fun initialBoard(): Array<Array<Piece?>> {
-            val grid = Array(8) { arrayOfNulls<Piece>(8) }
-            val backRank = listOf(
-                PieceType.ROOK,
-                PieceType.KNIGHT,
-                PieceType.BISHOP,
-                PieceType.QUEEN,
-                PieceType.KING,
-                PieceType.BISHOP,
-                PieceType.KNIGHT,
-                PieceType.ROOK
-            )
-            for (c in 0..7) {
-                grid[0][c] = Piece(PieceColor.BLACK, backRank[c])
-                grid[1][c] = Piece(PieceColor.BLACK, PieceType.PAWN)
-                grid[6][c] = Piece(PieceColor.WHITE, PieceType.PAWN)
-                grid[7][c] = Piece(PieceColor.WHITE, backRank[c])
+    fun toFen(): String {
+        val ranksBuilder = StringBuilder()
+        for (rank in 8 downTo 1) {
+            var emptyCount = 0
+            for (fileChar in 'a'..'h') {
+                val sq = "$fileChar$rank"
+                val piece = board[sq]
+                if (piece == null) {
+                    emptyCount++
+                } else {
+                    if (emptyCount > 0) {
+                        ranksBuilder.append(emptyCount)
+                        emptyCount = 0
+                    }
+                    val ch = when (piece.type) {
+                        PieceType.PAWN -> 'p'
+                        PieceType.KNIGHT -> 'n'
+                        PieceType.BISHOP -> 'b'
+                        PieceType.ROOK -> 'r'
+                        PieceType.QUEEN -> 'q'
+                        PieceType.KING -> 'k'
+                    }
+                    ranksBuilder.append(if (piece.color == PieceColor.WHITE) ch.uppercaseChar() else ch)
+                }
             }
-            return grid
+            if (emptyCount > 0) ranksBuilder.append(emptyCount)
+            if (rank > 1) ranksBuilder.append('/')
         }
+
+        val activeColor = if (turn == PieceColor.WHITE) "w" else "b"
+        return "${ranksBuilder} $activeColor - - 0 ${fullMoveNumber.coerceAtLeast(1)}"
     }
 }
 
-object ChessLogic {
-    private val pieceValues = mapOf(
-        PieceType.PAWN to 100,
-        PieceType.KNIGHT to 320,
-        PieceType.BISHOP to 330,
-        PieceType.ROOK to 500,
-        PieceType.QUEEN to 900,
-        PieceType.KING to 20000
-    )
+object ChessBoardEngine {
+    private val files = ('a'..'h').toList()
+    private val ranks = (1..8).toList()
 
-    fun isInside(row: Int, col: Int): Boolean = row in 0..7 && col in 0..7
-
-    fun findKing(board: Array<Array<Piece?>>, color: PieceColor): Square? {
-        for (r in 0..7) {
-            for (c in 0..7) {
-                val p = board[r][c]
-                if (p != null && p.color == color && p.type == PieceType.KING) {
-                    return Square(r, c)
-                }
+    fun allSquares(): List<String> {
+        val list = ArrayList<String>(64)
+        for (r in ranks) {
+            for (f in files) {
+                list.add("$f$r")
             }
         }
-        return null
+        return list
     }
 
-    fun isSquareAttacked(board: Array<Array<Piece?>>, target: Square, byColor: PieceColor): Boolean {
-        val pawnDir = if (byColor == PieceColor.WHITE) 1 else -1
-        val pawnRow = target.row + pawnDir
-        for (dc in listOf(-1, 1)) {
-            val pc = target.col + dc
-            if (isInside(pawnRow, pc)) {
-                val piece = board[pawnRow][pc]
-                if (piece != null && piece.color == byColor && piece.type == PieceType.PAWN) {
-                    return true
-                }
-            }
-        }
-
-        val knightOffsets = listOf(
-            -2 to -1, -2 to 1, -1 to -2, -1 to 2,
-            1 to -2, 1 to 2, 2 to -1, 2 to 1
-        )
-        for ((dr, dc) in knightOffsets) {
-            val r = target.row + dr
-            val c = target.col + dc
-            if (isInside(r, c)) {
-                val piece = board[r][c]
-                if (piece != null && piece.color == byColor && piece.type == PieceType.KNIGHT) {
-                    return true
-                }
-            }
-        }
-
-        for (dr in -1..1) {
-            for (dc in -1..1) {
-                if (dr == 0 && dc == 0) continue
-                val r = target.row + dr
-                val c = target.col + dc
-                if (isInside(r, c)) {
-                    val piece = board[r][c]
-                    if (piece != null && piece.color == byColor && piece.type == PieceType.KING) {
-                        return true
-                    }
-                }
-            }
-        }
-
-        val orthoDirs = listOf(-1 to 0, 1 to 0, 0 to -1, 0 to 1)
-        for ((dr, dc) in orthoDirs) {
-            var r = target.row + dr
-            var c = target.col + dc
-            while (isInside(r, c)) {
-                val piece = board[r][c]
-                if (piece != null) {
-                    if (piece.color == byColor && (piece.type == PieceType.ROOK || piece.type == PieceType.QUEEN)) {
-                        return true
-                    }
-                    break
-                }
-                r += dr
-                c += dc
-            }
-        }
-
-        val diagDirs = listOf(-1 to -1, -1 to 1, 1 to -1, 1 to 1)
-        for ((dr, dc) in diagDirs) {
-            var r = target.row + dr
-            var c = target.col + dc
-            while (isInside(r, c)) {
-                val piece = board[r][c]
-                if (piece != null) {
-                    if (piece.color == byColor && (piece.type == PieceType.BISHOP || piece.type == PieceType.QUEEN)) {
-                        return true
-                    }
-                    break
-                }
-                r += dr
-                c += dc
-            }
-        }
-
-        return false
+    fun initialState(): ChessGameState {
+        return fromFen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
     }
 
-    fun isInCheck(board: Array<Array<Piece?>>, color: PieceColor): Boolean {
-        val kingSquare = findKing(board, color) ?: return false
-        return isSquareAttacked(board, kingSquare, color.opposite())
-    }
+    fun fromFen(fen: String): ChessGameState {
+        val board = LinkedHashMap<String, BoardPiece>()
+        val parts = fen.trim().split(Regex("\\s+"))
+        val placement = parts.getOrNull(0) ?: ""
+        val turnToken = parts.getOrNull(1) ?: "w"
+        val moveNum = parts.getOrNull(5)?.toIntOrNull()?.coerceAtLeast(1) ?: 1
 
-    private fun addSlidingMoves(
-        board: Array<Array<Piece?>>,
-        from: Square,
-        color: PieceColor,
-        directions: List<Pair<Int, Int>>,
-        moves: MutableList<Move>
-    ) {
-        for ((dr, dc) in directions) {
-            var r = from.row + dr
-            var c = from.col + dc
-            while (isInside(r, c)) {
-                val target = board[r][c]
-                val to = Square(r, c)
-                if (target == null) {
-                    moves.add(Move(from, to))
+        val rankRows = placement.split("/")
+        for (idx in rankRows.indices) {
+            val rank = 8 - idx
+            if (rank !in 1..8) continue
+            var fileIdx = 0
+            for (ch in rankRows[idx]) {
+                if (fileIdx >= 8) break
+                if (ch.isDigit()) {
+                    fileIdx += ch.digitToInt()
                 } else {
-                    if (target.color != color) {
-                        moves.add(Move(from, to))
+                    val color = if (ch.isUpperCase()) PieceColor.WHITE else PieceColor.BLACK
+                    val type = when (ch.lowercaseChar()) {
+                        'p' -> PieceType.PAWN
+                        'n' -> PieceType.KNIGHT
+                        'b' -> PieceType.BISHOP
+                        'r' -> PieceType.ROOK
+                        'q' -> PieceType.QUEEN
+                        'k' -> PieceType.KING
+                        else -> null
                     }
-                    break
+                    if (type != null) {
+                        val sq = "${files[fileIdx]}$rank"
+                        board[sq] = BoardPiece(color, type)
+                    }
+                    fileIdx++
                 }
-                r += dr
-                c += dc
             }
         }
+
+        val turn = if (turnToken.lowercase() == "b") PieceColor.BLACK else PieceColor.WHITE
+        val inCheck = isKingInCheck(board, turn)
+        val hasAnyMove = hasAnyLegalMove(board, turn)
+        val gameOver = !hasAnyMove
+        val resultText = when {
+            !hasAnyMove && inCheck -> if (turn == PieceColor.WHITE) "كش مات • فوز الأسود" else "كش مات • فوز الأبيض"
+            !hasAnyMove && !inCheck -> "تعادل بالخنق (Stalemate)"
+            else -> null
+        }
+
+        return ChessGameState(
+            board = board,
+            turn = turn,
+            fullMoveNumber = moveNum,
+            isCheck = inCheck,
+            isGameOver = gameOver,
+            gameResultText = resultText
+        )
     }
 
-    private fun generatePseudoLegalMoves(state: GameState, color: PieceColor): List<Move> {
-        val moves = mutableListOf<Move>()
-        val board = state.board
+    fun generateLegalMovesForSquare(state: ChessGameState, square: String): List<String> {
+        val piece = state.board[square] ?: return emptyList()
+        if (piece.color != state.turn) return emptyList()
 
-        for (r in 0..7) {
-            for (c in 0..7) {
-                val piece = board[r][c] ?: continue
-                if (piece.color != color) continue
-                val from = Square(r, c)
+        val pseudoMoves = generatePseudoMovesForSquare(state.board, square, piece)
+        val legal = ArrayList<String>()
 
-                when (piece.type) {
-                    PieceType.PAWN -> {
-                        val dir = if (color == PieceColor.WHITE) -1 else 1
-                        val startRow = if (color == PieceColor.WHITE) 6 else 1
-                        val promoRow = if (color == PieceColor.WHITE) 0 else 7
-                        val oneStepRow = r + dir
+        for (uci in pseudoMoves) {
+            val nextBoard = applyMoveToBoard(state.board, uci)
+            if (!isKingInCheck(nextBoard, piece.color)) {
+                legal.add(uci)
+            }
+        }
+        return legal
+    }
 
-                        if (isInside(oneStepRow, c) && board[oneStepRow][c] == null) {
-                            if (oneStepRow == promoRow) {
-                                for (promo in listOf(
-                                    PieceType.QUEEN,
-                                    PieceType.ROOK,
-                                    PieceType.BISHOP,
-                                    PieceType.KNIGHT
-                                )) {
-                                    moves.add(Move(from, Square(oneStepRow, c), promotion = promo))
-                                }
-                            } else {
-                                moves.add(Move(from, Square(oneStepRow, c)))
-                            }
+    fun applyUciMove(state: ChessGameState, uci: String): ChessGameState? {
+        val clean = uci.trim().lowercase()
+        if (clean.length < 4) return null
 
-                            val twoStepRow = r + 2 * dir
-                            if (r == startRow && isInside(twoStepRow, c) && board[twoStepRow][c] == null) {
-                                moves.add(Move(from, Square(twoStepRow, c)))
-                            }
+        val fromSq = clean.substring(0, 2)
+        val toSq = clean.substring(2, 4)
+        val promoChar = if (clean.length >= 5) clean[4] else null
+
+        val piece = state.board[fromSq] ?: return null
+        if (piece.color != state.turn) return null
+
+        val legalMoves = generateLegalMovesForSquare(state, fromSq)
+        val matchedMove = legalMoves.firstOrNull { candidate ->
+            if (promoChar != null) {
+                candidate == "$fromSq$toSq$promoChar"
+            } else {
+                candidate.startsWith("$fromSq$toSq")
+            }
+        } ?: return null
+
+        val capturedPiece = state.board[toSq]
+        val nextBoard = applyMoveToBoard(state.board, matchedMove)
+        val movingPieceAfter = nextBoard[toSq] ?: piece
+        val nextTurn = state.turn.opposite()
+        val nextInCheck = isKingInCheck(nextBoard, nextTurn)
+        val nextHasMoves = hasAnyLegalMove(nextBoard, nextTurn)
+        val nextGameOver = !nextHasMoves
+
+        val san = buildSan(
+            movingPiece = piece,
+            finalPiece = movingPieceAfter,
+            fromSq = fromSq,
+            toSq = toSq,
+            captured = capturedPiece,
+            uci = matchedMove,
+            givesCheck = nextInCheck,
+            isMate = !nextHasMoves && nextInCheck
+        )
+
+        val moveNum = if (state.turn == PieceColor.WHITE) state.fullMoveNumber else state.fullMoveNumber + 1
+        val record = MoveRecord(
+            moveNumber = state.fullMoveNumber,
+            side = state.turn,
+            san = san,
+            uci = matchedMove,
+            captured = capturedPiece
+        )
+
+        val resultText = when {
+            !nextHasMoves && nextInCheck -> if (nextTurn == PieceColor.WHITE) "كش مات • فوز الأسود" else "كش مات • فوز الأبيض"
+            !nextHasMoves && !nextInCheck -> "تعادل بالخنق (Stalemate)"
+            else -> null
+        }
+
+        return state.copy(
+            board = nextBoard,
+            turn = nextTurn,
+            selectedSquare = null,
+            lastMoveUci = matchedMove,
+            moveHistory = state.moveHistory + record,
+            uciHistory = state.uciHistory + matchedMove,
+            fullMoveNumber = moveNum,
+            isCheck = nextInCheck,
+            isGameOver = nextGameOver,
+            gameResultText = resultText,
+            isEngineThinking = false
+        )
+    }
+
+    private fun applyMoveToBoard(board: Map<String, BoardPiece>, uci: String): Map<String, BoardPiece> {
+        val fromSq = uci.substring(0, 2)
+        val toSq = uci.substring(2, 4)
+        val promoChar = if (uci.length >= 5) uci[4] else null
+
+        val moving = board[fromSq] ?: return board
+        val updated = LinkedHashMap(board)
+        updated.remove(fromSq)
+
+        val finalPiece = if (moving.type == PieceType.PAWN && promoChar != null) {
+            val promoType = when (promoChar) {
+                'q' -> PieceType.QUEEN
+                'r' -> PieceType.ROOK
+                'b' -> PieceType.BISHOP
+                'n' -> PieceType.KNIGHT
+                else -> PieceType.QUEEN
+            }
+            BoardPiece(moving.color, promoType)
+        } else {
+            moving
+        }
+
+        updated[toSq] = finalPiece
+        return updated
+    }
+
+    private fun generatePseudoMovesForSquare(
+        board: Map<String, BoardPiece>,
+        square: String,
+        piece: BoardPiece
+    ): List<String> {
+        val f = square[0] - 'a'
+        val r = square[1] - '1'
+        val moves = ArrayList<String>()
+
+        fun sqAt(fileIdx: Int, rankIdx: Int): String? {
+            if (fileIdx !in 0..7 || rankIdx !in 0..7) return null
+            return "${files[fileIdx]}${rankIdx + 1}"
+        }
+
+        fun addSliding(dirs: List<Pair<Int, Int>>) {
+            for ((df, dr) in dirs) {
+                var nf = f + df
+                var nr = r + dr
+                while (nf in 0..7 && nr in 0..7) {
+                    val targetSq = sqAt(nf, nr) ?: break
+                    val occupant = board[targetSq]
+                    if (occupant == null) {
+                        moves.add("$square$targetSq")
+                    } else {
+                        if (occupant.color != piece.color) {
+                            moves.add("$square$targetSq")
                         }
+                        break
+                    }
+                    nf += df
+                    nr += dr
+                }
+            }
+        }
 
-                        for (dc in listOf(-1, 1)) {
-                            val nc = c + dc
-                            if (!isInside(oneStepRow, nc)) continue
-                            val targetPiece = board[oneStepRow][nc]
-                            if (targetPiece != null && targetPiece.color != color) {
-                                if (oneStepRow == promoRow) {
-                                    for (promo in listOf(
-                                        PieceType.QUEEN,
-                                        PieceType.ROOK,
-                                        PieceType.BISHOP,
-                                        PieceType.KNIGHT
-                                    )) {
-                                        moves.add(Move(from, Square(oneStepRow, nc), promotion = promo))
-                                    }
-                                } else {
-                                    moves.add(Move(from, Square(oneStepRow, nc)))
-                                }
-                            } else if (state.enPassantTarget == Square(oneStepRow, nc)) {
-                                moves.add(Move(from, Square(oneStepRow, nc), isEnPassant = true))
-                            }
+        when (piece.type) {
+            PieceType.PAWN -> {
+                val dir = if (piece.color == PieceColor.WHITE) 1 else -1
+                val startRank = if (piece.color == PieceColor.WHITE) 1 else 6
+                val promoRank = if (piece.color == PieceColor.WHITE) 7 else 0
+
+                val oneStepRank = r + dir
+                val oneSq = sqAt(f, oneStepRank)
+                if (oneSq != null && board[oneSq] == null) {
+                    if (oneStepRank == promoRank) {
+                        for (p in listOf('q', 'r', 'b', 'n')) moves.add("$square$oneSq$p")
+                    } else {
+                        moves.add("$square$oneSq")
+                        val twoStepRank = r + dir * 2
+                        val twoSq = sqAt(f, twoStepRank)
+                        if (r == startRank && twoSq != null && board[twoSq] == null) {
+                            moves.add("$square$twoSq")
                         }
                     }
+                }
 
-                    PieceType.KNIGHT -> {
-                        val offsets = listOf(
-                            -2 to -1, -2 to 1, -1 to -2, -1 to 2,
-                            1 to -2, 1 to 2, 2 to -1, 2 to 1
-                        )
-                        for ((dr, dc) in offsets) {
-                            val nr = r + dr
-                            val nc = c + dc
-                            if (isInside(nr, nc)) {
-                                val target = board[nr][nc]
-                                if (target == null || target.color != color) {
-                                    moves.add(Move(from, Square(nr, nc)))
-                                }
-                            }
+                for (df in listOf(-1, 1)) {
+                    val capFile = f + df
+                    val capRank = r + dir
+                    val capSq = sqAt(capFile, capRank) ?: continue
+                    val target = board[capSq]
+                    if (target != null && target.color != piece.color) {
+                        if (capRank == promoRank) {
+                            for (p in listOf('q', 'r', 'b', 'n')) moves.add("$square$capSq$p")
+                        } else {
+                            moves.add("$square$capSq")
                         }
                     }
+                }
+            }
 
-                    PieceType.BISHOP -> {
-                        addSlidingMoves(
-                            board,
-                            from,
-                            color,
-                            listOf(-1 to -1, -1 to 1, 1 to -1, 1 to 1),
-                            moves
-                        )
+            PieceType.KNIGHT -> {
+                val jumps = listOf(
+                    -2 to -1, -2 to 1, -1 to -2, -1 to 2,
+                    1 to -2, 1 to 2, 2 to -1, 2 to 1
+                )
+                for ((df, dr) in jumps) {
+                    val targetSq = sqAt(f + df, r + dr) ?: continue
+                    val occupant = board[targetSq]
+                    if (occupant == null || occupant.color != piece.color) {
+                        moves.add("$square$targetSq")
                     }
+                }
+            }
 
-                    PieceType.ROOK -> {
-                        addSlidingMoves(
-                            board,
-                            from,
-                            color,
-                            listOf(-1 to 0, 1 to 0, 0 to -1, 0 to 1),
-                            moves
-                        )
-                    }
+            PieceType.BISHOP -> addSliding(listOf(-1 to -1, -1 to 1, 1 to -1, 1 to 1))
+            PieceType.ROOK -> addSliding(listOf(-1 to 0, 1 to 0, 0 to -1, 0 to 1))
+            PieceType.QUEEN -> addSliding(
+                listOf(
+                    -1 to -1, -1 to 1, 1 to -1, 1 to 1,
+                    -1 to 0, 1 to 0, 0 to -1, 0 to 1
+                )
+            )
 
-                    PieceType.QUEEN -> {
-                        addSlidingMoves(
-                            board,
-                            from,
-                            color,
-                            listOf(
-                                -1 to 0, 1 to 0, 0 to -1, 0 to 1,
-                                -1 to -1, -1 to 1, 1 to -1, 1 to 1
-                            ),
-                            moves
-                        )
-                    }
-
-                    PieceType.KING -> {
-                        for (dr in -1..1) {
-                            for (dc in -1..1) {
-                                if (dr == 0 && dc == 0) continue
-                                val nr = r + dr
-                                val nc = c + dc
-                                if (isInside(nr, nc)) {
-                                    val target = board[nr][nc]
-                                    if (target == null || target.color != color) {
-                                        moves.add(Move(from, Square(nr, nc)))
-                                    }
-                                }
-                            }
-                        }
-
-                        val homeRow = if (color == PieceColor.WHITE) 7 else 0
-                        if (r == homeRow && c == 4 && !piece.hasMoved && !isInCheck(board, color)) {
-                            val kingSideRook = board[homeRow][7]
-                            if (
-                                kingSideRook != null &&
-                                kingSideRook.color == color &&
-                                kingSideRook.type == PieceType.ROOK &&
-                                !kingSideRook.hasMoved &&
-                                board[homeRow][5] == null &&
-                                board[homeRow][6] == null &&
-                                !isSquareAttacked(board, Square(homeRow, 5), color.opposite()) &&
-                                !isSquareAttacked(board, Square(homeRow, 6), color.opposite())
-                            ) {
-                                moves.add(
-                                    Move(
-                                        from = from,
-                                        to = Square(homeRow, 6),
-                                        isCastleKingside = true
-                                    )
-                                )
-                            }
-
-                            val queenSideRook = board[homeRow][0]
-                            if (
-                                queenSideRook != null &&
-                                queenSideRook.color == color &&
-                                queenSideRook.type == PieceType.ROOK &&
-                                !queenSideRook.hasMoved &&
-                                board[homeRow][1] == null &&
-                                board[homeRow][2] == null &&
-                                board[homeRow][3] == null &&
-                                !isSquareAttacked(board, Square(homeRow, 3), color.opposite()) &&
-                                !isSquareAttacked(board, Square(homeRow, 2), color.opposite())
-                            ) {
-                                moves.add(
-                                    Move(
-                                        from = from,
-                                        to = Square(homeRow, 2),
-                                        isCastleQueenside = true
-                                    )
-                                )
-                            }
-                        }
+            PieceType.KING -> {
+                val steps = listOf(
+                    -1 to -1, -1 to 0, -1 to 1,
+                    0 to -1, 0 to 1,
+                    1 to -1, 1 to 0, 1 to 1
+                )
+                for ((df, dr) in steps) {
+                    val targetSq = sqAt(f + df, r + dr) ?: continue
+                    val occupant = board[targetSq]
+                    if (occupant == null || occupant.color != piece.color) {
+                        moves.add("$square$targetSq")
                     }
                 }
             }
@@ -428,198 +374,115 @@ object ChessLogic {
         return moves
     }
 
-    private fun applyMoveToBoard(board: Array<Array<Piece?>>, move: Move): Array<Array<Piece?>> {
-        val nextBoard = Array(8) { r -> board[r].copyOf() }
-        val movingPiece = nextBoard[move.from.row][move.from.col] ?: return nextBoard
+    private fun isKingInCheck(board: Map<String, BoardPiece>, kingColor: PieceColor): Boolean {
+        val kingSq = board.entries.firstOrNull {
+            it.value.color == kingColor && it.value.type == PieceType.KING
+        }?.key ?: return false
 
-        nextBoard[move.from.row][move.from.col] = null
-
-        if (move.isEnPassant) {
-            val capturedRow = move.from.row
-            nextBoard[capturedRow][move.to.col] = null
+        val enemyColor = kingColor.opposite()
+        for ((sq, piece) in board) {
+            if (piece.color != enemyColor) continue
+            if (canPieceAttackSquare(board, sq, piece, kingSq)) {
+                return true
+            }
         }
-
-        if (move.isCastleKingside) {
-            val row = move.from.row
-            val rook = nextBoard[row][7]
-            nextBoard[row][7] = null
-            nextBoard[row][5] = rook?.copy(hasMoved = true)
-        } else if (move.isCastleQueenside) {
-            val row = move.from.row
-            val rook = nextBoard[row][0]
-            nextBoard[row][0] = null
-            nextBoard[row][3] = rook?.copy(hasMoved = true)
-        }
-
-        val finalType = move.promotion ?: movingPiece.type
-        nextBoard[move.to.row][move.to.col] = movingPiece.copy(
-            type = finalType,
-            hasMoved = true
-        )
-
-        return nextBoard
+        return false
     }
 
-    fun getLegalMoves(state: GameState, color: PieceColor = state.turn): List<Move> {
-        val pseudoMoves = generatePseudoLegalMoves(state, color)
-        return pseudoMoves.filter { move ->
-            val nextBoard = applyMoveToBoard(state.board, move)
-            !isInCheck(nextBoard, color)
+    private fun canPieceAttackSquare(
+        board: Map<String, BoardPiece>,
+        fromSq: String,
+        piece: BoardPiece,
+        targetSq: String
+    ): Boolean {
+        val f1 = fromSq[0] - 'a'
+        val r1 = fromSq[1] - '1'
+        val f2 = targetSq[0] - 'a'
+        val r2 = targetSq[1] - '1'
+        val df = f2 - f1
+        val dr = r2 - r1
+
+        return when (piece.type) {
+            PieceType.PAWN -> {
+                val dir = if (piece.color == PieceColor.WHITE) 1 else -1
+                dr == dir && (df == 1 || df == -1)
+            }
+            PieceType.KNIGHT -> {
+                val adf = kotlin.math.abs(df)
+                val adr = kotlin.math.abs(dr)
+                (adf == 2 && adr == 1) || (adf == 1 && adr == 2)
+            }
+            PieceType.KING -> {
+                kotlin.math.abs(df) <= 1 && kotlin.math.abs(dr) <= 1 && (df != 0 || dr != 0)
+            }
+            PieceType.BISHOP, PieceType.ROOK, PieceType.QUEEN -> {
+                val isDiag = kotlin.math.abs(df) == kotlin.math.abs(dr) && df != 0
+                val isOrtho = (df == 0 && dr != 0) || (dr == 0 && df != 0)
+                val allowed = when (piece.type) {
+                    PieceType.BISHOP -> isDiag
+                    PieceType.ROOK -> isOrtho
+                    PieceType.QUEEN -> isDiag || isOrtho
+                    else -> false
+                }
+                if (!allowed) return false
+
+                val stepF = df.coerceIn(-1, 1)
+                val stepR = dr.coerceIn(-1, 1)
+                var cf = f1 + stepF
+                var cr = r1 + stepR
+                while (cf != f2 || cr != r2) {
+                    val midSq = "${files[cf]}${cr + 1}"
+                    if (board[midSq] != null) return false
+                    cf += stepF
+                    cr += stepR
+                }
+                true
+            }
         }
     }
 
-    fun getLegalMovesForSquare(state: GameState, square: Square): List<Move> {
-        return getLegalMoves(state, state.turn).filter { it.from == square }
+    private fun hasAnyLegalMove(board: Map<String, BoardPiece>, turn: PieceColor): Boolean {
+        val dummyState = ChessGameState(board = board, turn = turn)
+        for ((sq, piece) in board) {
+            if (piece.color != turn) continue
+            if (generateLegalMovesForSquare(dummyState, sq).isNotEmpty()) {
+                return true
+            }
+        }
+        return false
     }
 
-    fun makeMove(state: GameState, move: Move): GameState {
-        val movingPiece = state.board[move.from.row][move.from.col] ?: return state
-        val capturedPiece = if (move.isEnPassant) {
-            state.board[move.from.row][move.to.col]
+    private fun buildSan(
+        movingPiece: BoardPiece,
+        finalPiece: BoardPiece,
+        fromSq: String,
+        toSq: String,
+        captured: BoardPiece?,
+        uci: String,
+        givesCheck: Boolean,
+        isMate: Boolean
+    ): String {
+        val prefix = when (movingPiece.type) {
+            PieceType.PAWN -> if (captured != null) "${fromSq[0]}x" else ""
+            PieceType.KNIGHT -> if (captured != null) "Nx" else "N"
+            PieceType.BISHOP -> if (captured != null) "Bx" else "B"
+            PieceType.ROOK -> if (captured != null) "Rx" else "R"
+            PieceType.QUEEN -> if (captured != null) "Qx" else "Q"
+            PieceType.KING -> if (captured != null) "Kx" else "K"
+        }
+
+        val promoSuffix = if (uci.length >= 5) {
+            "=${finalPiece.type.name.first()}"
         } else {
-            state.board[move.to.row][move.to.col]
+            ""
         }
 
-        val nextBoard = applyMoveToBoard(state.board, move)
-        val nextTurn = state.turn.opposite()
-
-        val nextEnPassant = if (
-            movingPiece.type == PieceType.PAWN &&
-            abs(move.to.row - move.from.row) == 2
-        ) {
-            val midRow = (move.from.row + move.to.row) / 2
-            Square(midRow, move.from.col)
-        } else {
-            null
+        val checkSuffix = when {
+            isMate -> "#"
+            givesCheck -> "+"
+            else -> ""
         }
 
-        val resetHalfMove = movingPiece.type == PieceType.PAWN || capturedPiece != null
-        val nextHalfMoveClock = if (resetHalfMove) 0 else state.halfMoveClock + 1
-        val nextFullMoveNumber = if (state.turn == PieceColor.BLACK) {
-            state.fullMoveNumber + 1
-        } else {
-            state.fullMoveNumber
-        }
-
-        val san = "${movingPiece.type.symbol}${move.to.toAlgebraic()}${
-            move.promotion?.symbol?.let { "=$it" } ?: ""
-        }"
-
-        return state.copyState(
-            board = nextBoard,
-            turn = nextTurn,
-            enPassantTarget = nextEnPassant,
-            halfMoveClock = nextHalfMoveClock,
-            fullMoveNumber = nextFullMoveNumber,
-            moveHistorySan = state.moveHistorySan + san,
-            lastMove = move
-        )
-    }
-
-    fun toFen(state: GameState): String {
-        val rows = (0..7).map { r ->
-            val sb = StringBuilder()
-            var emptyCount = 0
-            for (c in 0..7) {
-                val piece = state.board[r][c]
-                if (piece == null) {
-                    emptyCount++
-                } else {
-                    if (emptyCount > 0) {
-                        sb.append(emptyCount)
-                        emptyCount = 0
-                    }
-                    val ch = when (piece.type) {
-                        PieceType.KING -> 'k'
-                        PieceType.QUEEN -> 'q'
-                        PieceType.ROOK -> 'r'
-                        PieceType.BISHOP -> 'b'
-                        PieceType.KNIGHT -> 'n'
-                        PieceType.PAWN -> 'p'
-                    }
-                    sb.append(if (piece.color == PieceColor.WHITE) ch.uppercaseChar() else ch)
-                }
-            }
-            if (emptyCount > 0) sb.append(emptyCount)
-            sb.toString()
-        }
-
-        val activeColor = if (state.turn == PieceColor.WHITE) "w" else "b"
-
-        val castling = buildString {
-            val wKing = state.board[7][4]
-            if (wKing?.type == PieceType.KING && wKing.color == PieceColor.WHITE && !wKing.hasMoved) {
-                val wRookK = state.board[7][7]
-                if (wRookK?.type == PieceType.ROOK && wRookK.color == PieceColor.WHITE && !wRookK.hasMoved) {
-                    append('K')
-                }
-                val wRookQ = state.board[7][0]
-                if (wRookQ?.type == PieceType.ROOK && wRookQ.color == PieceColor.WHITE && !wRookQ.hasMoved) {
-                    append('Q')
-                }
-            }
-            val bKing = state.board[0][4]
-            if (bKing?.type == PieceType.KING && bKing.color == PieceColor.BLACK && !bKing.hasMoved) {
-                val bRookK = state.board[0][7]
-                if (bRookK?.type == PieceType.ROOK && bRookK.color == PieceColor.BLACK && !bRookK.hasMoved) {
-                    append('k')
-                }
-                val bRookQ = state.board[0][0]
-                if (bRookQ?.type == PieceType.ROOK && bRookQ.color == PieceColor.BLACK && !bRookQ.hasMoved) {
-                    append('q')
-                }
-            }
-            if (isEmpty()) append('-')
-        }
-
-        val epSquare = state.enPassantTarget?.toAlgebraic() ?: "-"
-        return "${rows.joinToString("/")} $activeColor $castling $epSquare ${state.halfMoveClock} ${state.fullMoveNumber}"
-    }
-
-    fun parseUciMove(state: GameState, uci: String): Move? {
-        val cleaned = uci.trim().lowercase()
-        if (cleaned.length < 4) return null
-
-        val from = Square.fromAlgebraic(cleaned.substring(0, 2)) ?: return null
-        val to = Square.fromAlgebraic(cleaned.substring(2, 4)) ?: return null
-        val promoChar = if (cleaned.length >= 5) cleaned[4] else null
-        val desiredPromo = when (promoChar) {
-            'q' -> PieceType.QUEEN
-            'r' -> PieceType.ROOK
-            'b' -> PieceType.BISHOP
-            'n' -> PieceType.KNIGHT
-            else -> null
-        }
-
-        val legalMoves = getLegalMoves(state, state.turn)
-        return legalMoves.firstOrNull { move ->
-            move.from == from &&
-                move.to == to &&
-                (desiredPromo == null || move.promotion == desiredPromo)
-        }
-    }
-
-    fun chooseFallbackMove(state: GameState, color: PieceColor = state.turn): Move? {
-        val legalMoves = getLegalMoves(state, color)
-        if (legalMoves.isEmpty()) return null
-
-        return legalMoves.maxByOrNull { move ->
-            var score = 0
-            val target = state.board[move.to.row][move.to.col]
-            if (target != null) {
-                score += (pieceValues[target.type] ?: 0) * 10
-            }
-            if (move.promotion != null) {
-                score += (pieceValues[move.promotion] ?: 0) * 8
-            }
-            if (move.isCastleKingside || move.isCastleQueenside) {
-                score += 60
-            }
-            val nextBoard = applyMoveToBoard(state.board, move)
-            if (isInCheck(nextBoard, color.opposite())) {
-                score += 50
-            }
-            score
-        }
+        return "$prefix$toSq$promoSuffix$checkSuffix"
     }
 }
