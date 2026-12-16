@@ -84,7 +84,9 @@ fun GrandmasterChessScreen(stockfish: StockfishEngine) {
                 if (stockfish.isAvailable()) stockfish.getBestMove(fen, 500) else null
             }
             val chosenMove = uciMove?.let { ChessLogic.parseUciMove(current, it) }
-                ?: withContext(Dispatchers.Default) { ChessLogic.chooseFallbackMove(current, depth = 2) }
+                ?: withContext(Dispatchers.Default) {
+                    ChessLogic.chooseFallbackMove(current, PieceColor.BLACK)
+                }
 
             if (chosenMove != null) {
                 val updated = ChessLogic.makeMove(current, chosenMove)
@@ -160,7 +162,6 @@ fun GrandmasterChessScreen(stockfish: StockfishEngine) {
                                     .background(bgColor)
                                     .clickable(enabled = !isThinking) {
                                         if (vsEngine && gameState.turn != PieceColor.WHITE) return@clickable
-
                                         val matchingMove = legalMovesForSelected.firstOrNull { it.to == sq }
                                         if (matchingMove != null) {
                                             val promoMove = if (
@@ -171,7 +172,6 @@ fun GrandmasterChessScreen(stockfish: StockfishEngine) {
                                             } else {
                                                 matchingMove
                                             }
-
                                             val nextState = ChessLogic.makeMove(gameState, promoMove)
                                             gameState = nextState
                                             selectedSquare = null
@@ -218,35 +218,29 @@ fun GrandmasterChessScreen(stockfish: StockfishEngine) {
         }
 
         Spacer(modifier = Modifier.height(12.dp))
-
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Button(
-                onClick = {
-                    gameState = GameState()
-                    selectedSquare = null
-                    legalMovesForSelected = emptyList()
-                    isThinking = false
-                    statusText = "دور الأبيض (أنت)"
-                }
-            ) {
+            Button(onClick = {
+                gameState = GameState()
+                selectedSquare = null
+                legalMovesForSelected = emptyList()
+                isThinking = false
+                statusText = "دور الأبيض (أنت)"
+            }) {
                 Text("لعبة جديدة")
             }
 
-            OutlinedButton(
-                onClick = {
-                    vsEngine = !vsEngine
-                    statusText = if (vsEngine) "وضع ضد المحرك مفعل" else "وضع لاعبين محلي"
-                }
-            ) {
+            OutlinedButton(onClick = {
+                vsEngine = !vsEngine
+                statusText = if (vsEngine) "وضع ضد المحرك مفعل" else "وضع لاعبين محلي"
+            }) {
                 Text(if (vsEngine) "ضد المحرك" else "لاعبان")
             }
         }
 
         Spacer(modifier = Modifier.height(10.dp))
-
         Text(
             text = "سجل النقلات (${gameState.moveHistorySan.size}):",
             color = Color.LightGray,
