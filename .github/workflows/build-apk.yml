@@ -23,7 +23,20 @@ jobs:
         uses: gradle/actions/setup-gradle@v3
 
       - name: Build Debug APK
-        run: gradle assembleDebug --stacktrace
+        run: |
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            ./gradlew assembleDebug --no-daemon --stacktrace 2>&1 | tee build.log
+          else
+            gradle assembleDebug --no-daemon --stacktrace 2>&1 | tee build.log
+          fi
+        continue-on-error: false
+
+      - name: Show Error Summary on Failure
+        if: failure()
+        run: |
+          echo "=== ERRORS FOUND ==="
+          grep -E "^e:|FAILURE:|Caused by:|Execution failed|Unresolved reference|error:" build.log | head -n 40 || tail -n 50 build.log
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
