@@ -5,6 +5,9 @@ on:
     branches: [ "main", "master" ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -16,21 +19,27 @@ jobs:
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
-          java-version: '17'
-          distribution: 'temurin'
+          java-version: "17"
+          distribution: "temurin"
+          cache: "gradle"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v3
 
+      - name: Verify environment
+        run: |
+          java -version
+          ls -la
+
       - name: Build Debug APK
         run: |
+          set -o pipefail
           if [ -f "./gradlew" ]; then
             chmod +x ./gradlew
             ./gradlew assembleDebug --no-daemon --stacktrace 2>&1 | tee build.log
           else
             gradle assembleDebug --no-daemon --stacktrace 2>&1 | tee build.log
           fi
-        continue-on-error: false
 
       - name: Show Error Summary on Failure
         if: failure()
@@ -43,3 +52,4 @@ jobs:
         with:
           name: GrandmasterChess-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
